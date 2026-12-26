@@ -232,6 +232,26 @@ const loadPlayerFiles = async (out) => {
   return files
 }
 
+// Nº de ventas publicadas de cada día (día -> ventas)
+const salesByDay = (files) => {
+  const days = new Map()
+  for (const file of files.values()) {
+    for (const card of file.cards) {
+      for (const { history } of Object.values(card.grades)) {
+        for (const [day, , count] of history) days.set(day, (days.get(day) || 0) + count)
+      }
+    }
+  }
+  return days
+}
+
+// Ventas normales de un día: mediana de los 14 días anteriores con ventas (0 si aún hay pocos para comparar)
+const PARTIAL_RATIO = 0.25
+const usualSales = (published, day) => {
+  const previous = [...published].filter(([e]) => e < day).sort((a, b) => b[0] - a[0]).slice(0, 14).map(([, count]) => count)
+  return previous.length >= 7 ? median(previous) : 0
+}
+
 // Añade las ventas de un día a las cartas de cada jugador (sustituye lo que hubiera de ese día)
 const mergeDay = (files, date, cards, playerNames) => {
   const day = toDayNumber(date)
@@ -420,22 +440,26 @@ const main = async () => {
   // También se repiten los ya hechos con un precio mínimo más alto del más bajo posible: entran las ventas más
   // baratas si ahora caben (los días hechos antes del precio mínimo automático no lo tienen guardado: 8 USD)
   // Y los hechos antes de pasar a USD las ventas en otra moneda (index.usd), con el mismo precio mínimo o uno más bajo
-  const previousFloor = (date) => index.days[date] !== 'final' ? Infinity : (index.minPrice?.[date] ?? LEGACY_MIN_PRICE)
-  const withoutUsd = (date) => index.days[date] === 'final' && !index.usd?.[date]
+  // Un día 'final' sin ninguna venta publicada no está hecho: la API aún no las tenía cuando se pidió
+  const files = await loadPlayerFiles(out)
+  const published = salesByDay(files)
+  const isDone = (date) => index.days[date] === 'final' && published.has(toDayNumber(date))
+  const previousFloor = (date) => !isDone(date) ? Infinity : (index.minPrice?.[date] ?? LEGACY_MIN_PRICE)
+  const withoutUsd = (date) => isDone(date) && !index.usd?.[date]
   const pending = []
   for (let day = today - 2; day >= today - LOOKBACK_DAYS; day--) {
     const date = toDate(day)
     if(FORCE || previousFloor(date) > PRICE_FLOORS[0] || withoutUsd(date)) pending.push(date)
   }
 
-  const files = await loadPlayerFiles(out)
   const queries = buildQueries(players, rules)
   let processed = 0
 
   for (const date of pending) {
     let sales
     let minPrice = null
-    const done = index.days[date] === 'final'
+    const done = isDone(date)
+    let empty = false
     // Uno ya hecho solo se repite con un precio mínimo más bajo que el que tiene
     const floors = PRICE_FLOORS.filter(floor => FORCE || floor < previousFloor(date) || (withoutUsd(date) && floor <= previousFloor(date)))
     try {
@@ -445,10 +469,19 @@ const main = async () => {
         // Sin cuota para contar y descargar algo útil, no se gasta más en recuentos
         if(rowsRemaining < queries.length * 4) break
         const total = await countDay(date, queries, floor)
+        if(total === 0){
+          empty = true
+          break
+        }
         if(total + queries.length * 2 <= rowsRemaining){
           minPrice = floor
           break
         }
+      }
+      // Sin ventas: la API va con retraso. No se marca como hecho y se vuelve a pedir en la siguiente ejecución
+      if(empty){
+        console.log(`::warning::${date}: la API no tiene ventas todavía, queda pendiente`)
+        continue
       }
       if(minPrice === null){
         // Uno ya hecho se queda como está (se intentará mejorar en otra ejecución); uno pendiente, en la siguiente
@@ -476,7 +509,11 @@ const main = async () => {
     readNow.add(date)
 
     mergeDay(files, date, cards, playerNames)
-    index.days[date] = 'final'
+    // Muchas menos ventas de lo normal: el día ha llegado a medias. Se publica lo que hay y se repite
+    const usual = usualSales(published, toDayNumber(date))
+    const partial = cards.length < usual * PARTIAL_RATIO
+    index.days[date] = partial ? 'partial' : 'final'
+    if(partial) console.log(`::warning::${date}: solo ${cards.length} ventas reconocidas (lo normal son unas ${usual}), se repetirá`)
     // Precio mínimo con el que se procesó cada día
     ;(index.minPrice ||= {})[date] = minPrice
     // Ya con las ventas en otra moneda pasadas a USD
@@ -497,7 +534,7 @@ const main = async () => {
     } catch (e) {}
     for (const name of rawFiles.sort()) {
       const date = name.slice(0, -5)
-      if(readNow.has(date) || index.days[date] !== 'final') continue
+      if(readNow.has(date) || !index.days[date]) continue
       const raw = await readJson(`${RAW_DIR}/${name}`)
       if(!raw) continue
       const { cards } = readSales(raw, parser, excluded)
@@ -514,6 +551,13 @@ const main = async () => {
       if(toDayNumber(name.slice(0, 10)) <= today - RAW_DAYS) await rm(`${RAW_DIR}/${name}`)
     }
   } catch (e) {}
+
+  // Sin ventas de ningún día que aún se pueda pedir: el workflow termina en error para que GitHub avise
+  const lastDay = Math.max(...salesByDay(files).keys())
+  if(lastDay < today - LOOKBACK_DAYS){
+    console.log(`::error::Precios sin actualizar: las últimas ventas son del ${Number.isFinite(lastDay) ? toDate(lastDay) : '(ninguna)'}`)
+    if(process.env.GITHUB_OUTPUT) await appendFile(process.env.GITHUB_OUTPUT, 'stale=true\n')
+  }
 
   // Sin días nuevos no hace falta publicar, salvo que falte algún archivo (uno nuevo del feed, como trends.json)
   const complete = (await readJson(`${out}/trends.json`)) && index.teams

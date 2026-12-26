@@ -80,3 +80,10 @@ jobs:
           git add -A
           git commit -q -m "Prices $(date -u +%F)"
           git push -q --force "$REMOTE" gh-pages
+
+      # Al final, para que lo anterior se publique igual: GitHub manda un correo cuando la ejecución falla
+      - name: Check prices are up to date
+        if: steps.build.outputs.stale == 'true'
+        run: |
+          echo "::error::TheCardAPI no da ventas nuevas: los precios están sin actualizar"
+          exit 1

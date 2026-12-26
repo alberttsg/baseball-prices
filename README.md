@@ -34,6 +34,10 @@ A diferencia de `basketball-prices`, cada día se procesa una sola vez y cuando 
 hacia atrás): un día de béisbol gasta casi todas las filas diarias del plan. Los precios llegan con dos días de
 retraso.
 
+Si la API aún no tiene ventas de un día, no se marca como hecho y se vuelve a pedir mientras esté dentro de
+`LOOKBACK_DAYS`. Si llega a medias (menos de un 25 % de lo normal) se publica como `partial` y se repite. Si no hay
+ventas de ningún día que aún se pueda pedir, la ejecución termina en error para que GitHub avise por correo.
+
 Las ventas en bruto de los últimos 60 días se guardan en la caché de Actions (`raw/`, privada, no se publica).
 Cuando cambian `cardParser.js` o las listas de `data/`, la siguiente ejecución vuelve a leer esos días sin gastar
 filas del plan. En cada ejecución, las anotaciones del log dicen por qué se han descartado las ventas no
