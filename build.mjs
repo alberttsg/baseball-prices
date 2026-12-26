@@ -110,9 +110,10 @@ const request = async (params) => {
   }
 }
 
+// Sin category: con 'sports' la API devuelve 0 ventas desde el 18-12-2026 (basketball-prices no la usa y sí las
+// recibe). Las de otro deporte se descartan en readSales
 const queryParams = (query, date, minPrice) => ({
   q: query,
-  category: 'sports',
   date_from: date,
   date_to: date,
   ...(minPrice ? { price_min: minPrice } : {}),
@@ -460,6 +461,7 @@ const main = async () => {
     let minPrice = null
     const done = isDone(date)
     let empty = false
+    const waiting = 1 + pending.slice(pending.indexOf(date) + 1).filter(e => !isDone(e)).length
     // Uno ya hecho solo se repite con un precio mínimo más bajo que el que tiene
     const floors = PRICE_FLOORS.filter(floor => FORCE || floor < previousFloor(date) || (withoutUsd(date) && floor <= previousFloor(date)))
     try {
@@ -473,7 +475,11 @@ const main = async () => {
           empty = true
           break
         }
-        if(total + queries.length * 2 <= rowsRemaining){
+        const rows = total + queries.length * 2
+        // Con más días sin hacer, las filas se reparten: si no, el más antiguo sale del plan y se pierde. Si
+        // con ningún precio cabe en su parte, vale el primero que cabe en todas las que quedan
+        if(minPrice === null && rows <= rowsRemaining) minPrice = floor
+        if(rows <= rowsRemaining / waiting){
           minPrice = floor
           break
         }
@@ -492,6 +498,7 @@ const main = async () => {
         console.log(`::warning::${date}: no cabe en las ${rowsRemaining} filas que quedan hoy: se procesará en la siguiente ejecución`)
         break
       }
+      if(minPrice > 0 && rowsRemaining < queries.length * 2) throw new BudgetError('Sin filas para descargar el día')
       sales = await fetchDay(date, queries, minPrice)
     } catch (e) {
       // Un día a medias no se guarda: se vuelve a intentar entero en la siguiente ejecución
