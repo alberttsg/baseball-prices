@@ -20,8 +20,15 @@ export const createSportCheck = ({ sport, rules, sharedNames, parser }) => {
   const shared = new Set(sharedNames)
   const words = rules.words.map(normalizeText)
   const otherWords = rules.otherWords.map(normalizeText)
-  // slug -> { yes, no, doubt }
+  // slug (o 'slug:alias') -> { yes, no, doubt }
   const names = new Map()
+  // Los alias se cuentan aparte: "Crosby" a secas también puede ser Maxx Crosby y no dice nada de "Sidney Crosby"
+  const nameKey = (title) => {
+    const found = parser.findPlayer(normalizeText(title))
+    if(!found) return null
+    const matched = found.matched.trim().replace(/ /g, '-')
+    return found.slug.startsWith(matched) ? found.slug : `${found.slug}:${matched}`
+  }
 
   // 2 de este deporte por el título o el set, 1 solo porque lo dice la API, -1 de otro, 0 no se sabe. card: null si el parser la ha descartado
   const vote = (sale, card) => {
@@ -36,7 +43,7 @@ export const createSportCheck = ({ sport, rules, sharedNames, parser }) => {
   const learn = (sales) => {
     for (const sale of sales) {
       const card = parser.read(sale)
-      const player = card?.player || parser.findPlayer(normalizeText(sale.title))?.slug
+      const player = nameKey(sale.title)
       if(!player) continue
       const value = vote(sale, card)
       // Descartada por otra cosa (lotes, reproducciones...): solo interesa si es de otro deporte
@@ -46,9 +53,10 @@ export const createSportCheck = ({ sport, rules, sharedNames, parser }) => {
     }
   }
 
+  // player: slug o 'slug:alias'
   const isTrusted = (player) => {
     const { yes, no, doubt } = names.get(player) || { yes: 0, no: 0, doubt: 0 }
-    const min = shared.has(player) ? TRUST.shared : TRUST.own
+    const min = shared.has(player.split(':')[0]) ? TRUST.shared : TRUST.own
     return yes >= min.votes && yes / (yes + no + doubt) >= min.share && no / (yes + no) <= min.against
   }
 
@@ -56,7 +64,7 @@ export const createSportCheck = ({ sport, rules, sharedNames, parser }) => {
     const value = vote(sale, card)
     if(value < 0) return false
     // La API se equivoca a veces de deporte: con un nombre compartido no basta con lo que diga ella
-    return value === 2 || (value === 1 && !shared.has(card.player)) || isTrusted(card.player)
+    return value === 2 || (value === 1 && !shared.has(card.player)) || isTrusted(nameKey(sale.title))
   }
 
   // Carta ya publicada de un día sin ventas en bruto (no se sabe el título): por el nombre, el set y el año

@@ -442,19 +442,26 @@ const checkSport = async (dates, { read, sportCheck }, excluded) => {
   const print = (title, list, size) => console.log(`${title}: ${Object.entries(list).sort((a, b) => b[1] - a[1]).slice(0, size).map(([name, n]) => `${name} ${n}`).join(' | ')}`)
   const doubtful = {}
   const suspicious = {}
+  const byWord = {}
   for (const date of dates) {
     const raw = await readJson(`${RAW_DIR}/${date}.json`)
     const { cards, rejected } = readSales(raw || [], { read, sportCheck }, excluded)
+    for (const sale of raw || []) {
+      const card = read(sale)
+      const word = card && sportCheck.isTrusted(card.player) && sportRules.otherWords.find(e => normalizeText(sale.title).includes(normalizeText(e)))
+      if(word) add(byWord, `${card.name}: ${word}`)
+    }
     for (const card of cards) {
       add(accepted, card.name)
       if(sportCheck.shared.has(card.player) && !sportCheck.isTrusted(card.player)) add(suspicious, `${card.name} ${card.year || '-'} ${card.set || '-'}`)
     }
     for (const [name, n] of Object.entries(rejected.notProven)) refused[name] = (refused[name] || 0) + n
   }
-  for (const [slug, { yes, no, doubt }] of sportCheck.names) if(no && sportCheck.isTrusted(slug) && no / (yes + no) > 0.02) doubtful[`${slug}${sportCheck.shared.has(slug) ? '*' : ''} ${yes}/${no}/${doubt}`] = yes + no + doubt
+  for (const [slug, { yes, no, doubt }] of sportCheck.names) if(no && sportCheck.isTrusted(slug) && no / (yes + no) > 0.02) doubtful[`${slug}${sportCheck.shared.has(slug.split(':')[0]) ? '*' : ''} ${yes}/${no}/${doubt}`] = yes + no + doubt
   console.log(`${dates.length} días (${dates[0]} a ${dates.at(-1)}), ${sum(accepted)} ventas aceptadas, ${sum(refused)} descartadas por no demostrar que son de ${SPORT}`)
   print('Descartadas', refused, 400)
   print('Aceptadas de nombres compartidos no fiables', suspicious, 400)
+  print('Descartadas de nombres fiables por una palabra de otro deporte', byWord, 100)
   print('Nombres fiables con ventas de otro deporte (a favor/en contra/dudosas, * compartido)', doubtful, 300)
 }
 
