@@ -4,6 +4,8 @@
 // La carpeta de salida tiene lo ya publicado: el histórico de cada carta se completa con los días nuevos.
 // Para saber cuántas filas del plan gasta un día (sin procesar nada; gasta una fila por búsqueda):
 //   THECARDAPI_KEY=... node build.mjs --estimate [YYYY-MM-DD]
+// Para ver qué descarta el filtro de deporte (sportCheck.js) en los días guardados en raw/, sin publicar nada:
+//   node build.mjs --check
 //
 // Es el mismo proceso que basketball-prices. Diferencias: se descartan las ventas que la API marca como de
 // otro deporte y, antes de procesar un día, se cuentan sus filas y se elige el precio mínimo más bajo con el
@@ -32,6 +34,8 @@
 import { readFile, writeFile, readdir, mkdir, rm, appendFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { createParser, variantKey, normalizeText } from './cardParser.js'
+import { createSportCheck } from './sportCheck.js'
+import sportRules from './sportRules.js'
 
 const API_URL = 'https://www.thecardapi.com/api/v1/market/sales'
 const API_KEY = process.env.THECARDAPI_KEY
@@ -352,13 +356,23 @@ const apiNumber = (value) => {
   return /^[A-Z0-9]{1,6}(?:-[A-Z0-9]{1,6})?$/.test(number) ? number : null
 }
 
+// Carta de una venta (en formato rawSale): el título y, lo que no dice, de los datos de la API. null si no se reconoce
+const createReader = ({ parse, findSet }) => (sale) => {
+  const card = parse(sale.title, { grader: sale.grader, grade: sale.grade })
+  if(!card) return null
+  if(!card.number && sale.number) card.number = apiNumber(sale.number)
+  if(!card.set && sale.set) card.set = findSet(sale.set)
+  if(!card.year && Number(sale.year) >= 1880) card.year = Number(sale.year)
+  return card
+}
+
 const REJECT_SAMPLES = 15
 
 // Cartas reconocidas en las ventas (en formato rawSale) y por qué se descartan las demás (para el log)
-const readSales = (sales, { parse, findSet }, excluded) => {
+const readSales = (sales, { read, sportCheck }, excluded) => {
   const cards = []
   const sports = {}
-  const rejected = { otherSport: 0, noPrice: 0, noPriceReasons: {}, excluded: {}, noPlayer: [], noSetOrNumber: [] }
+  const rejected = { otherSport: 0, notProven: {}, noPrice: 0, noPriceReasons: {}, excluded: {}, noPlayer: [], noSetOrNumber: [] }
   let excludedCount = 0
   for (const sale of sales) {
     const sport = sale.sport || '(vacío)'
@@ -372,7 +386,7 @@ const readSales = (sales, { parse, findSet }, excluded) => {
       rejected.noPriceReasons[reason] = (rejected.noPriceReasons[reason] || 0) + 1
       continue
     }
-    const card = parse(sale.title, { grader: sale.grader, grade: sale.grade })
+    const card = read(sale)
     if(!card){
       const text = normalizeText(sale.title)
       const word = excluded.find(w => text.includes(w))
@@ -382,10 +396,8 @@ const readSales = (sales, { parse, findSet }, excluded) => {
       } else rejected.noPlayer.push(sale.title)
       continue
     }
-    // Lo que el título no dice, de los datos de la API
-    if(!card.number && sale.number) card.number = apiNumber(sale.number)
-    if(!card.set && sale.set) card.set = findSet(sale.set)
-    if(!card.year && Number(sale.year) >= 1880) card.year = Number(sale.year)
+    // Nada dice que sea de este deporte
+    if(!sportCheck.accepts(sale, card)){ rejected.notProven[card.name] = (rejected.notProven[card.name] || 0) + 1; continue }
     if(!card.set && !card.number){ rejected.noSetOrNumber.push(sale.title); continue }
     cards.push({ ...card, price: cents(sale.price), image: sale.image })
   }
@@ -394,11 +406,12 @@ const readSales = (sales, { parse, findSet }, excluded) => {
 }
 
 // Resumen de los descartes de un día, con ejemplos (anotación ::notice:: del log, se ve en la ejecución)
-const rejectedNotice = (date, { otherSport, noPrice, noPriceReasons, excluded, excludedCount, noPlayer, noSetOrNumber }) => {
+const rejectedNotice = (date, { otherSport, notProven, noPrice, noPriceReasons, excluded, excludedCount, noPlayer, noSetOrNumber }) => {
   const priceReasons = Object.entries(noPriceReasons || {}).sort((a, b) => b[1] - a[1]).map(([r, n]) => `${r} ${n}`).join(', ')
   const sample = (titles) => titles.slice(0, REJECT_SAMPLES).map(t => String(t).slice(0, 90).replace(/%/g, '%25').replace(/[\r\n]+/g, ' ')).join(' ¦ ')
+  const unproven = Object.entries(notProven).sort((a, b) => b[1] - a[1])
   const words = Object.entries(excluded).sort((a, b) => b[1] - a[1]).slice(0, 25).map(([w, n]) => `${w} ${n}`).join(', ')
-  return `::notice::${date} descartadas: otro deporte ${otherSport}, sin precio ${noPrice} (${priceReasons}), palabra excluida ${excludedCount} (${words})` +
+  return `::notice::${date} descartadas: otro deporte ${otherSport}, sin nada que diga que es de ${SPORT} ${unproven.reduce((sum, e) => sum + e[1], 0)} (${unproven.slice(0, 25).map(([name, n]) => `${name} ${n}`).join(', ')}), sin precio ${noPrice} (${priceReasons}), palabra excluida ${excludedCount} (${words})` +
     ` %0A· sin jugador ${noPlayer.length}: ${sample(noPlayer)}` +
     ` %0A· sin set ni número ${noSetOrNumber.length}: ${sample(noSetOrNumber)}`
 }
@@ -411,19 +424,60 @@ const estimate = async (date, queries) => {
   console.log(`Plan: ${rowsLimit} filas al día, quedan ${rowsRemaining} hoy`)
 }
 
+// Días guardados en raw/
+const loadRawDates = async () => {
+  try {
+    return (await readdir(RAW_DIR)).filter(name => name.endsWith('.json')).map(name => name.slice(0, -5)).sort()
+  } catch (e) {
+    return []
+  }
+}
+
+// Qué hace el filtro de deporte con los días guardados: totales y nombres con más ventas aceptadas y descartadas
+const checkSport = async (dates, { read, sportCheck }, excluded) => {
+  const accepted = {}
+  const refused = {}
+  const add = (list, name) => { list[name] = (list[name] || 0) + 1 }
+  const sum = (list) => Object.values(list).reduce((total, n) => total + n, 0)
+  const print = (title, list, size) => console.log(`${title}: ${Object.entries(list).sort((a, b) => b[1] - a[1]).slice(0, size).map(([name, n]) => `${name} ${n}`).join(' | ')}`)
+  const doubtful = {}
+  const suspicious = {}
+  for (const date of dates) {
+    const raw = await readJson(`${RAW_DIR}/${date}.json`)
+    const { cards, rejected } = readSales(raw || [], { read, sportCheck }, excluded)
+    for (const card of cards) {
+      add(accepted, card.name)
+      if(sportCheck.shared.has(card.player) && !sportCheck.isTrusted(card.player)) add(suspicious, `${card.name} ${card.year || '-'} ${card.set || '-'}`)
+    }
+    for (const [name, n] of Object.entries(rejected.notProven)) refused[name] = (refused[name] || 0) + n
+  }
+  for (const [slug, { yes, no, doubt }] of sportCheck.names) if(no && sportCheck.isTrusted(slug) && no / (yes + no) > 0.02) doubtful[`${slug}${sportCheck.shared.has(slug) ? '*' : ''} ${yes}/${no}/${doubt}`] = yes + no + doubt
+  console.log(`${dates.length} días (${dates[0]} a ${dates.at(-1)}), ${sum(accepted)} ventas aceptadas, ${sum(refused)} descartadas por no demostrar que son de ${SPORT}`)
+  print('Descartadas', refused, 400)
+  print('Aceptadas de nombres compartidos no fiables', suspicious, 400)
+  print('Nombres fiables con ventas de otro deporte (a favor/en contra/dudosas, * compartido)', doubtful, 300)
+}
+
 const main = async () => {
   const out = process.argv[2]
   if(!out) throw new Error('Uso: node build.mjs <carpeta de salida> | --estimate [YYYY-MM-DD]')
-  if(!API_KEY) throw new Error('Falta THECARDAPI_KEY')
+  if(!API_KEY && out !== '--check') throw new Error('Falta THECARDAPI_KEY')
 
   const players = await readJson('data/players.json')
   const rules = await readJson('data/rules.json')
 
   if(out === '--estimate') return estimate(process.argv[3] || toDate(todayNumber() - 1), buildQueries(players, rules))
+  const sharedNames = await readJson('data/shared-names.json')
   const parser = createParser({ players, rules })
+  parser.read = createReader(parser)
+  parser.sportCheck = createSportCheck({ sport: SPORT, rules: sportRules, sharedNames, parser })
   const excluded = rules.excluded.map(word => normalizeText(word))
+  // Las ventas guardadas de todos los días dicen qué nombres son de este deporte
+  const rawDates = await loadRawDates()
+  for (const date of rawDates) parser.sportCheck.learn(await readJson(`${RAW_DIR}/${date}.json`) || [])
+  if(out === '--check') return checkSport(rawDates, parser, excluded)
   // Versión del parser y sus listas: si cambia, se vuelven a leer los días guardados en raw/
-  const parserVersion = createHash('sha1').update(await readFile('cardParser.js')).update(JSON.stringify(rules)).update(JSON.stringify(players)).digest('hex').slice(0, 12)
+  const parserVersion = createHash('sha1').update(await readFile('cardParser.js')).update(await readFile('sportCheck.js')).update(await readFile('sportRules.js')).update(JSON.stringify(sharedNames)).update(JSON.stringify(rules)).update(JSON.stringify(players)).digest('hex').slice(0, 12)
   // Días leídos en esta ejecución (no hace falta volver a leerlos)
   const readNow = new Set()
   // Cambio de moneda del día (se pide solo si hay ventas nuevas)
@@ -444,6 +498,27 @@ const main = async () => {
   // Un día 'final' sin ninguna venta publicada no está hecho: la API aún no las tenía cuando se pidió
   const files = await loadPlayerFiles(out)
   const published = salesByDay(files)
+  // Con otro parser se rehace todo desde cero con raw/, para que no quede nada de lo que se leyó antes. De los días
+  // publicados que ya no están en raw/ se queda lo que pasa el filtro de deporte
+  if(index.parser !== parserVersion && rawDates.length){
+    const saved = new Set(rawDates.filter(date => index.days[date]).map(toDayNumber))
+    let removed = 0
+    for (const [slug, file] of files) {
+      file.team = null
+      file.cards = file.cards.filter(card => {
+        const keep = parser.sportCheck.acceptsPublished(slug, card)
+        for (const [grade, entry] of Object.entries(card.grades)) {
+          entry.history = entry.history.filter(e => !saved.has(e[0]))
+          if(!keep) removed += entry.history.reduce((sum, e) => sum + e[2], 0)
+          if(!entry.history.length) delete card.grades[grade]
+        }
+        return keep && Object.keys(card.grades).length
+      })
+      if(!file.cards.length) files.delete(slug)
+    }
+    const missing = [...published.keys()].filter(day => !saved.has(day)).sort((a, b) => a - b).map(toDate)
+    if(missing.length) console.log(`::notice::Sin ventas en bruto de ${missing.join(', ')}: quitadas ${removed} ventas de otros deportes`)
+  }
   const isDone = (date) => index.days[date] === 'final' && published.has(toDayNumber(date))
   const previousFloor = (date) => !isDone(date) ? Infinity : (index.minPrice?.[date] ?? LEGACY_MIN_PRICE)
   const withoutUsd = (date) => isDone(date) && !index.usd?.[date]
@@ -512,6 +587,7 @@ const main = async () => {
     await mkdir(RAW_DIR, { recursive: true })
     await writeFile(`${RAW_DIR}/${date}.json`, JSON.stringify(raw))
     // sports: deporte que pone la API en las ventas (en el log, para ver si se puede filtrar solo por él)
+    if(!rawDates.includes(date)) parser.sportCheck.learn(raw)
     const { cards, sports, rejected } = readSales(raw, parser, excluded)
     readNow.add(date)
 
@@ -531,18 +607,13 @@ const main = async () => {
     console.log(rejectedNotice(date, rejected))
   }
 
-  // Si ha cambiado el parser (cardParser.js, rules.json o players.json), los días guardados en raw/ se vuelven a
+  // Si ha cambiado el parser (cardParser.js, sportCheck.js, sportRules.js o las listas de data/), los días guardados en raw/ se vuelven a
   // leer: las mejoras llegan también a los días ya procesados sin gastar filas
   let reread = 0
   if(index.parser !== parserVersion){
-    let rawFiles = []
-    try {
-      rawFiles = (await readdir(RAW_DIR)).filter(name => name.endsWith('.json'))
-    } catch (e) {}
-    for (const name of rawFiles.sort()) {
-      const date = name.slice(0, -5)
+    for (const date of rawDates) {
       if(readNow.has(date) || !index.days[date]) continue
-      const raw = await readJson(`${RAW_DIR}/${name}`)
+      const raw = await readJson(`${RAW_DIR}/${date}.json`)
       if(!raw) continue
       const { cards } = readSales(raw, parser, excluded)
       mergeDay(files, date, cards, playerNames)

@@ -51,3 +51,12 @@ THECARDAPI_KEY=... node build.mjs --estimate
 
 THECARDAPI_KEY=... LOOKBACK_DAYS=1 node build.mjs public
 ```
+
+## Solo béisbol
+
+La API se busca por nombre de jugador y la mayoría de las ventas llegan sin deporte. `sportCheck.js` solo acepta una
+venta si algo dice que es de béisbol (la API, el título, el equipo, el set) o si las demás ventas de ese nombre lo son
+claramente. Con los nombres que tiene también un jugador de la NFL, NBA o NHL (`data/shared-names.json`, se genera con
+`node shared-names.mjs`) se exige más. Las palabras y los sets están en `sportRules.js`. Al cambiar cualquiera de esos
+archivos, la siguiente ejecución vuelve a leer los días guardados. `node build.mjs --check` enseña qué descarta, sin
+publicar nada.
