@@ -27,12 +27,12 @@ concurrency:
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 50
     env:
       REMOTE: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
       THECARDAPI_KEY: ${{ secrets.THECARDAPI_KEY }}
-      # Días hacia atrás que permite el plan de TheCardAPI (gratis: 3, Starter: 14). Variable del repositorio
-      LOOKBACK_DAYS: ${{ vars.LOOKBACK_DAYS || '3' }}
+      # Días hacia atrás que permite el plan de TheCardAPI (30: se usan 29). Variable del repositorio
+      LOOKBACK_DAYS: ${{ vars.LOOKBACK_DAYS || '29' }}
       # Opcional: precio mínimo (USD) desde el que se prueba. Sin la variable, cada día se elige solo el más bajo
       # que cabe en las filas del plan (build.mjs, PRICE_FLOORS)
       MIN_PRICE: ${{ vars.MIN_PRICE || '' }}

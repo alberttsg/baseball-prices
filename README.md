@@ -22,7 +22,7 @@ publica el resultado en la rama `gh-pages` (GitHub Pages). El formato de los arc
 ## Configuración en GitHub
 
 1. Secreto del repositorio `THECARDAPI_KEY` (Settings > Secrets and variables > Actions).
-2. Variable del repositorio `LOOKBACK_DAYS`: días hacia atrás del plan de TheCardAPI (gratis: 3, Starter: 14).
+2. Variable del repositorio `LOOKBACK_DAYS`: días hacia atrás del plan de TheCardAPI (30: se usan 29 para no tocar el límite).
 3. No hace falta precio mínimo: cada día se cuentan sus ventas y se elige el precio mínimo más bajo con el que caben
    en las filas que quedan del plan (todas; si no, desde 1 USD, 2 USD...). El que se usó en cada día queda en
    `index.json` (`minPrice`). La variable `MIN_PRICE` (opcional) solo sube el mínimo desde el que se prueba.
@@ -34,9 +34,11 @@ A diferencia de `basketball-prices`, cada día se procesa una sola vez y cuando 
 hacia atrás): un día de béisbol gasta casi todas las filas diarias del plan. Los precios llegan con dos días de
 retraso.
 
-Si la API aún no tiene ventas de un día, no se marca como hecho y se vuelve a pedir mientras esté dentro de
-`LOOKBACK_DAYS`. Si llega a medias (menos de un 25 % de lo normal) se publica como `partial` y se repite. Si no hay
-ventas de ningún día que aún se pueda pedir, la ejecución termina en error para que GitHub avise por correo.
+La API sigue añadiendo ventas de un día durante semanas. Cada ejecución vuelve a pedir los últimos `LOOKBACK_DAYS` días,
+pero solo lo nuevo (`indexed_after`), y lo junta con lo guardado en `raw/`. Los días sin ventas se piden primero y gastan
+como mucho `NEW_DAY_SHARE` de las filas del plan: en béisbol no caben todas las ventas del día y se piden desde el precio
+mínimo más bajo con el que caben. No se cuentan las subastas de eBay con el precio sin confirmar (0 o 1 pujas: puede ser
+el de salida). Si no hay ventas de los últimos 4 días, la ejecución termina en error para que GitHub avise por correo.
 
 Las ventas en bruto de los últimos 60 días se guardan en la caché de Actions (`raw/`, privada, no se publica).
 Cuando cambian `cardParser.js` o las listas de `data/`, la siguiente ejecución vuelve a leer esos días sin gastar
