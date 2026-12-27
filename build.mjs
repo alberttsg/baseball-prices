@@ -46,6 +46,11 @@ const LOOKBACK_DAYS = Number(process.env.LOOKBACK_DAYS || 29)
 const REFRESH_HOURS = 20
 // Parte de las filas diarias del plan que puede gastar un día pedido entero: el resto es para lo que llega tarde
 const NEW_DAY_SHARE = 0.55
+// Parte de las filas que puede gastar cada día en lo que llega tarde: lo que deja libre un día nuevo. Si no cabe, se
+// sube el precio mínimo (dejarlo para otra ejecución no sirve: siempre hay un día nuevo que va delante)
+const LATE_SHARE = 0.35
+// Pasados estos minutos no se empieza otro día: se publica lo que haya (el workflow se corta a los 50 sin publicar)
+const MAX_MINUTES = 30
 // Los recuentos se hacen solo con los jugadores que ya tienen ventas (menos búsquedas): margen por los demás
 const COUNT_MARGIN = 1.3
 // Días sin ventas nuevas con los que el workflow avisa
@@ -555,7 +560,12 @@ const main = async () => {
   const knownQueries = known.length ? buildQueries(known, rules) : queries
   let processed = 0
 
+  const begin = Date.now()
   for (const { date, since } of pending) {
+    if(Date.now() - begin > MAX_MINUTES * 60 * 1000){
+      console.log(`::notice::${MAX_MINUTES} minutos: el resto de los días, en la siguiente ejecución`)
+      break
+    }
     let sales
     let minPrice = null
     let total = 0
@@ -569,7 +579,7 @@ const main = async () => {
       for (const floor of PRICE_FLOORS.filter(e => e >= minFloor)) {
         if(rowsRemaining < knownQueries.length * 4) break
         total = await countDay(date, knownQueries, floor, since)
-        const limit = Number.isFinite(rowsLimit) ? rowsLimit * (since ? 0.8 : NEW_DAY_SHARE) : Infinity
+        const limit = Number.isFinite(rowsLimit) ? rowsLimit * (since ? LATE_SHARE : NEW_DAY_SHARE) : Infinity
         if(cost(total) <= Math.min(rowsRemaining, limit)){
           minPrice = floor
           break
@@ -578,7 +588,8 @@ const main = async () => {
       }
       if(minPrice === null){
         console.log(`::warning::${date}: no cabe en las ${rowsRemaining} filas que quedan hoy: se pedirá en la siguiente ejecución`)
-        if(rowsRemaining < knownQueries.length * 4) break
+        // Contar otro día cuesta filas y minutos: si este ya no cabe en las que quedan, los demás tampoco
+        if(rowsRemaining < knownQueries.length * 4 || (since && rowsRemaining < rowsLimit * LATE_SHARE)) break
         continue
       }
       if(total === 0){
