@@ -46,6 +46,10 @@ const LOOKBACK_DAYS = Number(process.env.LOOKBACK_DAYS || 29)
 const REFRESH_HOURS = 20
 // Parte de las filas diarias del plan que puede gastar un día pedido entero: el resto es para lo que llega tarde
 const NEW_DAY_SHARE = 0.55
+// Un día entero no se pide con menos de esta parte de las filas (saldría solo con las ventas más caras): ni se cuenta.
+// Un día atrasado (sin ventas y de hace más de RECENT_DAYS) puede gastar todo lo que deja libre el día nuevo
+const WHOLE_DAY_MIN_SHARE = 0.4
+const RECENT_DAYS = 2
 // Parte de las filas que puede gastar cada día en lo que llega tarde: lo que deja libre un día nuevo. Si no cabe, se
 // sube el precio mínimo (dejarlo para otra ejecución no sirve: siempre hay un día nuevo que va delante)
 const LATE_SHARE = 0.35
@@ -68,7 +72,7 @@ const PAGE_LIMIT = 1000
 // todas las filas del plan y entran las cartas baratas siempre que se pueda. MIN_PRICE (variable del repositorio,
 // opcional) es el mínimo desde el que se empieza a probar
 const MIN_PRICE = Number(process.env.MIN_PRICE) || 0
-const PRICE_FLOORS = [0, 1, 2, 3, 5, 8, 12, 20, 40].filter(floor => floor >= MIN_PRICE)
+const PRICE_FLOORS = [0, 1, 2, 3, 5, 8, 12, 20, 40, 60, 100, 150].filter(floor => floor >= MIN_PRICE)
 const SPORT = 'Baseball'
 // Ventas en bruto de cada día (solo lo que lee el parser), en la caché de Actions (privada, no se publica):
 // cuando cambian cardParser.js o las listas, los días guardados se vuelven a leer sin gastar filas del plan
@@ -146,6 +150,18 @@ const countDay = async (date, queries, minPrice, since = null) => {
     await sleep(250)
   }
   return total
+}
+
+// El precio mínimo más bajo que cabe, empezando por start (el que sirvió la última vez) en vez de por 0: cada recuento
+// gasta filas. Devuelve null si no cabe ninguno
+const lowestFloor = async (floors, start, fits) => {
+  let i = Math.max(0, floors.findIndex(floor => floor >= start))
+  if(await fits(floors[i])){
+    while (i > 0 && await fits(floors[i - 1])) i--
+    return floors[i]
+  }
+  while (++i < floors.length) if(await fits(floors[i])) return floors[i]
+  return null
 }
 
 // Todas las ventas de un día de los jugadores de la lista, desde ese precio mínimo
@@ -561,30 +577,52 @@ const main = async () => {
   let processed = 0
 
   const begin = Date.now()
+  let backlogFull = false
   for (const { date, since } of pending) {
     if(Date.now() - begin > MAX_MINUTES * 60 * 1000){
       console.log(`::notice::${MAX_MINUTES} minutos: el resto de los días, en la siguiente ejecución`)
       break
     }
+    // recent: día nuevo. backlog: atrasado, sin ninguna venta. late: lo que ha llegado después
+    const kind = since ? 'late' : toDayNumber(date) >= today - RECENT_DAYS ? 'recent' : 'backlog'
     let sales
     let minPrice = null
     let total = 0
     try {
-      // El precio mínimo más bajo con el que cabe lo que falta del día (un día a medias no se guarda). Si con las filas
-      // de otra ejecución sí cabría, se deja para entonces en vez de perder las ventas baratas, salvo que mañana ya
-      // esté fuera del plan. Lo que llega tarde se pide desde el mismo precio que el resto del día
       const lastChance = toDayNumber(date) <= today - LOOKBACK_DAYS
-      const minFloor = since ? index.minPrice?.[date] || 0 : 0
+      const enough = () => rowsRemaining >= (lastChance || !Number.isFinite(rowsLimit) ? knownQueries.length * 4 : rowsLimit * WHOLE_DAY_MIN_SHARE)
       const cost = (count) => Math.ceil(count * (since ? 1 : COUNT_MARGIN)) + (since ? knownQueries : queries).length * 2
-      for (const floor of PRICE_FLOORS.filter(e => e >= minFloor)) {
-        if(rowsRemaining < knownQueries.length * 4) break
-        total = await countDay(date, knownQueries, floor, since)
-        const limit = Number.isFinite(rowsLimit) ? rowsLimit * (since ? LATE_SHARE : NEW_DAY_SHARE) : Infinity
-        if(cost(total) <= Math.min(rowsRemaining, limit)){
-          minPrice = floor
-          break
+      const share = since ? LATE_SHARE : kind === 'recent' ? NEW_DAY_SHARE : 1
+      const limit = () => Number.isFinite(rowsLimit) ? rowsLimit * share : Infinity
+
+      if(since){
+        // Lo que llega tarde se pide desde el mismo precio que el resto del día. Si con las filas de otra ejecución sí
+        // cabría, se deja para entonces en vez de perder las ventas baratas, salvo que mañana ya esté fuera del plan
+        const minFloor = index.minPrice?.[date] || 0
+        for (const floor of PRICE_FLOORS.filter(e => e >= minFloor)) {
+          if(rowsRemaining < knownQueries.length * 4) break
+          total = await countDay(date, knownQueries, floor, since)
+          if(cost(total) <= Math.min(rowsRemaining, limit())){
+            minPrice = floor
+            break
+          }
+          if(!lastChance && cost(total) <= limit()) break
         }
-        if(!lastChance && cost(total) <= limit) break
+      } else {
+        if(!lastChance && (!enough() || (kind === 'backlog' && backlogFull))) continue
+        // Día entero (un día a medias no se guarda)
+        const totals = new Map()
+        const lastDate = Object.keys(index.minPrice || {}).filter(e => published.has(toDayNumber(e))).sort().at(-1)
+        minPrice = await lowestFloor(PRICE_FLOORS, index.startFloor?.[kind] ?? index.minPrice?.[lastDate] ?? 0, async floor => {
+          if(!enough()) return false
+          totals.set(floor, await countDay(date, knownQueries, floor))
+          return cost(totals.get(floor)) <= Math.min(rowsRemaining, limit())
+        })
+        total = totals.get(minPrice) || 0
+        // Ya publicado pero sin ventas en bruto: no se cambia por uno con menos ventas
+        if(minPrice !== null && published.has(toDayNumber(date)) && minPrice > (index.minPrice?.[date] || 0)) continue
+        // Los días atrasados son parecidos: si uno no cabe, contar los demás solo gasta filas
+        if(minPrice === null && kind === 'backlog') backlogFull = true
       }
       if(minPrice === null){
         console.log(`::warning::${date}: no cabe en las ${rowsRemaining} filas que quedan hoy: se pedirá en la siguiente ejecución`)
@@ -621,6 +659,7 @@ const main = async () => {
     fetched[date] = startedAt
     ;(index.minPrice ||= {})[date] = minPrice
     ;(index.usd ||= {})[date] = true
+    if(!since) (index.startFloor ||= {})[kind] = minPrice
     processed++
     console.log(`::notice::${date}: ${saved.length} ventas guardadas -> ${raw.length} (desde ${minPrice} USD), ${published.get(toDayNumber(date)) || 0} publicadas -> ${cards.length}. Quedan ${rowsRemaining} filas hoy. Deporte: ${Object.entries(sports).sort((a, b) => b[1] - a[1]).map(([sport, count]) => `${sport} ${count}`).join(', ')}`)
     console.log(rejectedNotice(date, rejected))

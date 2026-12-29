@@ -24,7 +24,7 @@ publica el resultado en la rama `gh-pages` (GitHub Pages). El formato de los arc
 1. Secreto del repositorio `THECARDAPI_KEY` (Settings > Secrets and variables > Actions).
 2. Variable del repositorio `LOOKBACK_DAYS`: días hacia atrás del plan de TheCardAPI (30: se usan 29 para no tocar el límite).
 3. No hace falta precio mínimo: cada día se cuentan sus ventas y se elige el precio mínimo más bajo con el que caben
-   en las filas que quedan del plan (todas; si no, desde 1 USD, 2 USD...). El que se usó en cada día queda en
+   en las filas que quedan del plan (todas; si no, desde 1 USD, 2 USD... hasta 150). Se empieza a contar por el último que sirvió (`startFloor`). El que se usó en cada día queda en
    `index.json` (`minPrice`). La variable `MIN_PRICE` (opcional) solo sube el mínimo desde el que se prueba.
 4. Settings > Pages: rama `gh-pages`, carpeta `/` (después de la primera ejecución).
 
@@ -38,7 +38,8 @@ La API sigue añadiendo ventas de un día durante semanas. Cada ejecución vuelv
 pero solo lo nuevo (`indexed_after`), y lo junta con lo guardado en `raw/`. Los días sin ventas se piden primero y gastan
 como mucho `NEW_DAY_SHARE` de las filas del plan: en béisbol no caben todas las ventas del día y se piden desde el precio
 mínimo más bajo con el que caben. No se cuentan las subastas de eBay con el precio sin confirmar (0 o 1 pujas: puede ser
-el de salida). Si no hay ventas de los últimos 4 días, la ejecución termina en error para que GitHub avise por correo.
+el de salida). Los días atrasados sin ninguna venta
+gastan lo que deja libre el día nuevo (uno por día, más o menos), antes que lo que llega tarde. Si no hay ventas de los últimos 4 días, la ejecución termina en error para que GitHub avise por correo.
 
 Las ventas en bruto de los últimos 60 días se guardan en la caché de Actions (`raw/`, privada, no se publica).
 Cuando cambian `cardParser.js` o las listas de `data/`, la siguiente ejecución vuelve a leer esos días sin gastar
